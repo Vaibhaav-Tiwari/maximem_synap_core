@@ -556,6 +556,11 @@ def build_scope_with_maca(
         user_id=str(user_deterministic_uuid(cust_uuid, effective_user_id, is_b2c=is_b2c))
         if effective_user_id and cust_uuid
         else None,
+        # The same external ids the mapped builder carries. Readers that compare
+        # against stored rows (a conversation's owner) need these, and without
+        # them an IdMapper failure turned the owner away.
+        external_user_id=effective_user_id,
+        external_customer_id=resolved_customer,
     )
 
 
