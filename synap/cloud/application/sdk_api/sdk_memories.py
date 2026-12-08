@@ -1589,8 +1589,10 @@ async def delete_memory(
     providers = get_cached_providers()
     scope = _scope_of_stored_row(auth, client_uuid, existing_row)
 
-    # Record the DELETE in memory_actions with the content we captured above;
-    # the memories row is gone now, so this is our only chance.
+    # Record the DELETE in memory_actions. That a delete happened, and to which
+    # memory, is the audit; the text is not. It used to be written here as
+    # previous_content, and the memory browser served it back after the
+    # delete, so deleting sensitive text did not delete it.
     if auth.correlation_id:
         try:
             from synap.cloud.agents.ingestion.storage.sqlalchemy_rdbms_wrapper import SQLAlchemyRDBMSWrapper
@@ -1601,7 +1603,7 @@ async def delete_memory(
                 action="DELETE",
                 memory_id=memory_id,
                 content=None,
-                previous_content=existing_row.content,
+                previous_content=None,
                 memory_type=existing_row.memory_type,
             )
         except Exception as e:
@@ -1611,6 +1613,23 @@ async def delete_memory(
     # is already gone, so failing the request now would be worse than
     # answering it: the caller is told instead, in the body.
     still_present_in: List[str] = []
+
+    # The memory's earlier audit rows (its CREATE, UPDATEs, and the rows that
+    # link it to a memory it replaced or was replaced by) still hold its text.
+    # Forget blanks them with this same step; delete, and retention expiry,
+    # which goes through this route, did not.
+    try:
+        from synap.cloud.application.memory_forget.erase_copies import _scrub_actions
+        await _scrub_actions(session, scope, [memory_id])
+        await session.commit()
+    except Exception as e:
+        # The cleanup steps below use this session too.
+        await session.rollback()
+        still_present_in.append("audit log")
+        logger.error(
+            "Audit log cleanup FAILED for memory %s: the memory is deleted but "
+            "its text is still in memory_actions: %s", memory_id, e,
+        )
     # The source document is shared, so "kept" is an ordinary outcome and not a
     # failure. It is reported separately from `still_present_in`, which means
     # something went wrong.

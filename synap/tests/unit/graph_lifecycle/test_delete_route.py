@@ -35,20 +35,28 @@ class FakeResult:
 
 
 class FakeSession:
-    def __init__(self, row):
+    def __init__(self, row, fail_on=None):
         self.row = row
         self.sql = []
+        self.calls = []  # (sql, params, commits before it)
         self.commits = 0
+        self.fail_on = fail_on
 
     async def execute(self, stmt, params=None):
         sql = str(stmt)
         self.sql.append(sql)
+        self.calls.append((sql, params, self.commits))
+        if self.fail_on and self.fail_on in sql:
+            raise RuntimeError("database unavailable")
         if "SELECT content, memory_type" in sql:
             return FakeResult(self.row)
         return FakeResult(None, 0)
 
     async def commit(self):
         self.commits += 1
+
+    async def rollback(self):
+        self.rollbacks = getattr(self, "rollbacks", 0) + 1
 
 
 class FakeLifecycle:
@@ -313,3 +321,57 @@ async def test_real_service_erases_only_in_the_callers_write_graph(wired, monkey
     answer = await sdk_memories.delete_memory(str(uuid.uuid4()), _auth(), FakeSession(None),
                                               customer_id="acme", user_id="u1")
     assert answer.kind == "relationship" and answer.graph_released.edges_deleted == 1
+
+
+# Issue #11: a deleted memory's text must not stay in the audit log, where the
+# memory browser serves it. Forget already blanks these rows; delete (and
+# retention, which goes through this route) did not.
+
+def _audit_scrubs(session, memory_id):
+    return [(sql, params, commits) for sql, params, commits in session.calls
+            if "UPDATE memory_actions" in sql and memory_id in (params or {}).get("ids", [])]
+
+
+async def test_delete_blanks_the_memorys_text_in_the_audit_log(wired):
+    mid = str(uuid.uuid4())
+    session = FakeSession(_row())
+
+    answer = await sdk_memories.delete_memory(mid, _auth(), session)
+
+    scrubs = _audit_scrubs(session, mid)
+    assert len(scrubs) == 1
+    sql, params, commits_before = scrubs[0]
+    assert "content = NULL" in sql and "previous_content = NULL" in sql
+    # Committed: a later commit than the one the scrub ran after.
+    assert session.commits > commits_before
+    assert answer.fully_removed is True
+
+
+async def test_the_delete_audit_row_does_not_keep_the_text(wired, monkeypatch):
+    from synap.cloud.agents.ingestion.storage import sqlalchemy_rdbms_wrapper as wrapper
+    written = []
+
+    async def capture(self, **kwargs):
+        written.append(kwargs)
+
+    monkeypatch.setattr(wrapper.SQLAlchemyRDBMSWrapper, "insert_memory_action", capture)
+    auth = SDKAuthContext(client_id=str(uuid.uuid4()), instance_id="inst_x",
+                          credential_id=uuid.uuid4(), correlation_id="req-1")
+
+    await sdk_memories.delete_memory(str(uuid.uuid4()), auth, FakeSession(_row()))
+
+    assert [w["action"] for w in written] == ["DELETE"]
+    assert written[0]["previous_content"] is None
+    assert written[0]["content"] is None
+    assert "I work at Acme Corp" not in repr(written)
+
+
+async def test_a_failed_audit_scrub_is_reported_not_hidden(wired):
+    session = FakeSession(_row(), fail_on="UPDATE memory_actions")
+
+    answer = await sdk_memories.delete_memory(str(uuid.uuid4()), _auth(), session)
+
+    assert "audit log" in answer.still_present_in
+    assert answer.fully_removed is False
+    # The session is usable again for the cleanup steps after it.
+    assert session.rollbacks == 1
