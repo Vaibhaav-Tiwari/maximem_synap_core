@@ -38,10 +38,11 @@ MAX_BATCHES_PER_CYCLE = 5
 # After this many cycles a leftover copy is reported and no longer retried.
 MAX_CLEANUP_ATTEMPTS = 5
 
-# The two stores the delete route reports on that a retry can repeat. A leftover
+# The stores the delete route reports on that a retry can repeat. A leftover
 # "source text" is not retried: the route purges it only after counting the other
-# memories that rest on the same document, and that row is gone by the retry.
-RETRYABLE_STORES = ("search index", "graph")
+# memories that rest on the same document, and that row is gone by the retry. The
+# "audit log" is keyed by memory id, so a retry can still find its rows.
+RETRYABLE_STORES = ("search index", "graph", "audit log")
 
 
 def _positive_int_env(name: str, default: int) -> int:
@@ -332,6 +333,16 @@ def _real_deps() -> Deps:
             except Exception as exc:  # noqa: BLE001
                 left.append("graph")
                 logger.warning("retention_graph_retry_failed memory_id=%s error=%s",
+                               cand.memory_id, type(exc).__name__)
+        if "audit log" in item.stores:
+            try:
+                from synap.cloud.application.memory_forget.erase_copies import _scrub_actions
+                async with get_db_session() as session:
+                    await _scrub_actions(session, scope, [cand.memory_id])
+                    await session.commit()
+            except Exception as exc:  # noqa: BLE001
+                left.append("audit log")
+                logger.warning("retention_audit_retry_failed memory_id=%s error=%s",
                                cand.memory_id, type(exc).__name__)
         # A store was just cleaned: drop cached bundles that may still hold it.
         if len(left) < len(item.stores):

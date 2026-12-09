@@ -1470,6 +1470,30 @@ async def update_memory(
         except Exception as e:
             logger.warning("memory_action UPDATE audit failed memory_id=%s (non-fatal): %s", memory_id, e)
 
+        # A delete that lands while the embedding and graph steps above run
+        # blanks this memory's audit rows before the insert above, which then
+        # puts the old and new text back. So check after writing: if the
+        # memory is gone, blank its rows again. Either the delete's scrub runs
+        # after this insert, or this check sees the row already deleted.
+        try:
+            still_there = await session.execute(
+                text("""
+                    SELECT 1 FROM memories
+                    WHERE id = CAST(:memory_id AS uuid)
+                      AND client_id = CAST(:client_id AS uuid)
+                """),
+                {"memory_id": memory_id, "client_id": client_uuid},
+            )
+            if still_there.fetchone() is None:
+                from synap.cloud.application.memory_forget.erase_copies import _scrub_actions
+                await _scrub_actions(session, scope, [memory_id])
+                await session.commit()
+        except Exception as e:
+            logger.error(
+                "Audit log cleanup after a concurrent delete FAILED for memory %s: "
+                "its text may be back in memory_actions: %s", memory_id, e,
+            )
+
     # Re-fetch updated row
     return await get_memory(memory_id, auth, session)
 

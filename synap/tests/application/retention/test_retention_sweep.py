@@ -414,6 +414,76 @@ async def test_a_leftover_copy_is_retried_on_a_later_cycle_until_it_is_gone():
     assert len(w.retry_calls) == 2                    # nothing left to retry
 
 
+async def test_a_failed_audit_scrub_is_retried_on_a_later_cycle():
+    # Issue #11: the delete route reports "audit log" when it could not blank the
+    # memory's audit rows. The row is gone after the delete, so a retry is the
+    # only way the text ever leaves memory_actions.
+    w = World()
+    w.add("m", "inst_a", 90)
+    w.partial["m"] = ["audit log"]
+    w.retry_ok = False
+    deps, ledger = make_deps(w, {"inst_a": cfg(30)}), CleanupLedger()
+    await run_cycle(deps, ledger)
+    assert "m" in ledger.items
+    await run_cycle(deps, ledger)
+    assert w.retry_calls == [("m", ["audit log"])]
+
+
+class _AuditSession:
+    def __init__(self, fail=False):
+        self.fail, self.calls, self.commits = fail, [], 0
+
+    async def execute(self, stmt, params=None):
+        self.calls.append((str(stmt), params))
+        if self.fail:
+            raise RuntimeError("database unavailable")
+
+    async def commit(self):
+        self.commits += 1
+
+
+def _audit_retry_deps(monkeypatch, session):
+    from synap.cloud.database import connection
+
+    @contextlib.asynccontextmanager
+    async def fake_db_session():
+        yield session
+
+    monkeypatch.setattr(connection, "get_db_session", fake_db_session)
+    return sweep._real_deps()
+
+
+def _audit_item(memory_id):
+    import uuid
+    cand = SimpleNamespace(memory_id=memory_id, client_id=str(uuid.uuid4()),
+                           customer_id=str(uuid.uuid4()), user_id=str(uuid.uuid4()))
+    return SimpleNamespace(candidate=cand, instance_id="inst_x", stores=["audit log"])
+
+
+async def test_the_audit_retry_blanks_the_rows_and_commits(monkeypatch):
+    from synap.cloud.application.sdk_api import sdk_memories
+
+    async def no_cache(cid):
+        return True
+
+    monkeypatch.setattr(sdk_memories, "_invalidate_query_cache", no_cache)
+    session = _AuditSession()
+    deps = _audit_retry_deps(monkeypatch, session)
+    item = _audit_item("11111111-1111-1111-1111-111111111111")
+
+    assert await deps.retry_cleanup(item) == []
+    [(sql, params)] = session.calls
+    assert "UPDATE memory_actions" in sql
+    assert params["ids"] == [item.candidate.memory_id]
+    assert session.commits == 1
+
+
+async def test_an_audit_retry_that_fails_again_stays_owed(monkeypatch):
+    deps = _audit_retry_deps(monkeypatch, _AuditSession(fail=True))
+
+    assert await deps.retry_cleanup(_audit_item("22222222-2222-2222-2222-222222222222")) == ["audit log"]
+
+
 async def test_a_leftover_copy_is_given_up_after_the_attempt_limit(caplog):
     w = World()
     w.add("m", "inst_a", 90)
