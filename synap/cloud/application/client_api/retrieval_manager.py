@@ -620,6 +620,11 @@ def _uncompacted_tail(messages: List[Any]) -> List[Any]:
     return list(messages[-keep:])
 
 
+# Appended to every L1 key that names a conversation. Entries cached before the
+# conversation owner check existed have keys without it, so they cannot be hit.
+_OWNER_CHECKED_KEY_MARK = "|oc"
+
+
 def conversation_belongs_to_caller(
     owner: Optional[Mapping[str, Any]],
     *,
@@ -9804,6 +9809,16 @@ class RetrievalManager:
         # is byte-identical.
         if decision.max_results_per_query:
             _skip_suffix += f"|pq{int(decision.max_results_per_query)}"
+        # A hit returns the whole bundle, conversation block included, before
+        # fetch_short_term_context checks who owns the conversation. Bundles
+        # written before that check could hold another person's summary and
+        # turns, or (for a customer or client fetch) other users' short-term
+        # items, and Core keeps one build id across upgrades, so their keys
+        # would still match. Marking every key that names a conversation
+        # leaves those entries unreachable. Keys with no conversation stay
+        # byte-identical.
+        if decision.conversation_id:
+            _skip_suffix += _OWNER_CHECKED_KEY_MARK
 
         # ⚠ The resolved chain IS the scope, and it was not in this key.
         #

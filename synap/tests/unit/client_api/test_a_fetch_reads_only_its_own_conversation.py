@@ -439,3 +439,165 @@ def test_the_ownership_rule(owner, user_id, customer_id, is_b2c, expected):
     assert conversation_belongs_to_caller(
         owner, user_id=user_id, customer_id=customer_id, is_b2c=is_b2c,
     ) is expected
+
+
+class TestTheL1Key:
+    """A whole-bundle hit returns before the owner check. Bundles cached before
+    the check existed must not be reachable from a key built after it."""
+
+    def _key(self, **kw):
+        from synap.cloud.agents.models.decisions import ContextDecision, TriggerType
+
+        decision = ContextDecision(
+            decision_id="d-1", trigger_type=TriggerType.EXPLICIT_REQUEST,
+            client_id=CLIENT, instance_id=INSTANCE, user_id="fay", **kw,
+        )
+        return RetrievalManager.__new__(RetrievalManager)._build_cache_key(decision, None)
+
+    def test_a_key_that_names_a_conversation_misses_entries_cached_before_the_check(self, monkeypatch):
+        after = self._key(conversation_id=CONVERSATION)
+        monkeypatch.setattr(rm, "_OWNER_CHECKED_KEY_MARK", "")  # the key as it was built before
+
+        assert self._key(conversation_id=CONVERSATION) != after
+
+    def test_a_key_with_no_conversation_is_unchanged(self, monkeypatch):
+        after = self._key()
+        monkeypatch.setattr(rm, "_OWNER_CHECKED_KEY_MARK", "")
+
+        assert self._key() == after
+
+
+class _ConversationRowSession:
+    """The `conversation` lookup `_resolve_scope_from_conversation` runs."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def execute(self, stmt, params):
+        hit = [r for r in self.rows
+               if r["conversation_id"] == params["conversation_id"]
+               and r["instance_id"] == params["instance_id"]]
+        row = (hit[0]["user_id"], hit[0]["customer_id"], None) if hit else None
+        return SimpleNamespace(first=lambda: row)
+
+
+class _RetrievalManagerStandIn:
+    """Runs the real short-term read the way `fetch_context` does and returns
+    its bundle. The long-term arms are not what these tests are about."""
+
+    def __init__(self, reader):
+        self.reader = reader
+
+    async def fetch_context(self, decision, scope=None):
+        from synap.cloud.agents.models.bundles import ContextBundle
+
+        _, ctx = await self.reader.fetch_short_term_context(
+            decision.conversation_id, decision.instance_id, decision.user_id,
+            customer_id=str(scope.customer_id) if scope.customer_id else None,
+            client_id=scope.client_id, scope=scope,
+        )
+        return ContextBundle(bundle_id="b-1", decision_id=decision.decision_id,
+                             conversation_context=ctx)
+
+
+@pytest.fixture
+def routes(monkeypatch):
+    """The fetch routes, wired to one stored conversation (Eli's, at acme)."""
+    from synap.cloud.application.sdk_api import sdk_context
+    from synap.cloud.database import connection
+    from synap.cloud.shared import id_mapper
+    from synap.cloud.shared import scope as scope_mod
+
+    rows = [_owner_row()]
+
+    async def strict(instance_id, maca_scoping=None):
+        return "strict"
+
+    monkeypatch.setattr(connection, "get_session_factory",
+                        lambda: (lambda: _ConversationRowSession(rows)))
+    monkeypatch.setattr(id_mapper, "get_id_mapper", lambda: FakeIdMapper())
+    monkeypatch.setattr(scope_mod, "attach_scope_chain", AsyncMock(return_value=None))
+    monkeypatch.setattr(scope_mod, "effective_user_context_isolation", strict)
+    monkeypatch.setattr(rm, "_load_maca_config", AsyncMock(return_value=None))
+    monkeypatch.setattr(sdk_context, "_b2c_check", AsyncMock(return_value=None))
+    return sdk_context, _RetrievalManagerStandIn(_reader(FakePostgres(rows)))
+
+
+def _auth():
+    import uuid
+    from synap.cloud.application.sdk_api.sdk_auth import SDKAuthContext
+
+    return SDKAuthContext(client_id=CLIENT, instance_id=INSTANCE,
+                          credential_id=uuid.uuid4(), correlation_id="")
+
+
+def _served(response):
+    ctx = response.conversation_context
+    return ctx is not None and (SECRET_SUMMARY in (ctx.summary or "")
+                                or any(SECRET_TURN in str(t) for t in ctx.recent_turns))
+
+
+class TestTheRoutes:
+
+    @pytest.mark.asyncio
+    async def test_user_fetch_by_another_user(self, routes):
+        sdk_context, manager = routes
+        request = sdk_context.ContextFetchRequest(
+            conversation_id=CONVERSATION, user_id="fay", customer_id=OWNER_CUSTOMER)
+
+        response = await sdk_context.fetch_user_context(request, _auth(), manager)
+
+        assert not _served(response)
+
+    @pytest.mark.asyncio
+    async def test_conversation_fetch_naming_another_user(self, routes):
+        sdk_context, manager = routes
+        request = sdk_context.ContextFetchRequest(
+            conversation_id=CONVERSATION, user_id="fay", customer_id=OWNER_CUSTOMER)
+
+        response = await sdk_context.fetch_conversation_context(request, _auth(), manager)
+
+        assert not _served(response)
+
+    @pytest.mark.asyncio
+    async def test_conversation_fetch_by_the_owner(self, routes):
+        sdk_context, manager = routes
+        request = sdk_context.ContextFetchRequest(
+            conversation_id=CONVERSATION, user_id=OWNER, customer_id=OWNER_CUSTOMER)
+
+        response = await sdk_context.fetch_conversation_context(request, _auth(), manager)
+
+        assert _served(response)
+
+    @pytest.mark.asyncio
+    async def test_client_fetch(self, routes):
+        sdk_context, manager = routes
+        request = sdk_context.ContextFetchRequest(conversation_id=CONVERSATION)
+
+        response = await sdk_context.fetch_client_context(request, _auth(), manager)
+
+        assert not _served(response)
+
+    @pytest.mark.xfail(strict=True, reason=(
+        "An id-less /conversation/fetch fills user_id and customer_id from the "
+        "stored conversation, so it passes the owner check as the owner. #80 "
+        "makes the route refuse a fetch with neither id; drop this marker then."))
+    @pytest.mark.asyncio
+    async def test_conversation_fetch_with_only_a_conversation_id(self, routes):
+        from fastapi import HTTPException
+
+        sdk_context, manager = routes
+        request = sdk_context.ContextFetchRequest(conversation_id=CONVERSATION)
+
+        try:
+            response = await sdk_context.fetch_conversation_context(request, _auth(), manager)
+        except HTTPException as refused:
+            assert refused.status_code == 400
+            return
+        assert not _served(response)
