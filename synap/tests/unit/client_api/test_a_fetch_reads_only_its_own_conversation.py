@@ -585,9 +585,11 @@ class TestTheRoutes:
         assert not _served(response)
 
     @pytest.mark.xfail(strict=True, reason=(
-        "An id-less /conversation/fetch fills user_id and customer_id from the "
-        "stored conversation, so it passes the owner check as the owner. #80 "
-        "makes the route refuse a fetch with neither id; drop this marker then."))
+        "An id-less /conversation/fetch fills user_id, customer_id and the scope "
+        "path from the stored conversation, so it passes the owner check as the "
+        "owner. The SDK sends no ids on this call, so the route cannot refuse it "
+        "yet. That case is tracked as its own issue; drop this marker when it is "
+        "fixed."))
     @pytest.mark.asyncio
     async def test_conversation_fetch_with_only_a_conversation_id(self, routes):
         from fastapi import HTTPException
