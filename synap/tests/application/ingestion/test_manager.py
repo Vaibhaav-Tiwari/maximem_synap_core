@@ -199,15 +199,61 @@ class TestIngestionManager:
         """Test batch ingestion with fail_fast."""
         doc1 = IngestDocumentRequest(content="", scope=scope)  # Invalid
         doc2 = IngestDocumentRequest(content="Valid doc", scope=scope)
-        
+
         batch_request = IngestBatchRequest(
             documents=[doc1, doc2],
             scope=scope,
             fail_fast=True,
         )
-        
+
         with pytest.raises(ValidationError):
             await manager.ingest_batch(batch_request)
+
+    @pytest.mark.asyncio
+    async def test_ingest_batch_spends_each_document_once(
+        self, manager, scope, redis
+    ):
+        """A batch of N consumes exactly N slots, not 2N.
+
+        check_batch spends the whole batch's budget up front; the
+        batch-internal ingest_document calls used to run the per-document
+        check too, so the same documents were counted a second time and a
+        batch of N drained 2N slots."""
+        docs = [
+            IngestDocumentRequest(content=f"Doc {i}", scope=scope)
+            for i in range(3)
+        ]
+        batch_request = IngestBatchRequest(documents=docs, scope=scope)
+
+        response = await manager.ingest_batch(batch_request)
+
+        assert response.succeeded == 3
+        minute_key = (
+            f"ratelimit:{scope.client_id}:minute:"
+            f"{datetime.utcnow().strftime('%Y%m%d%H%M')}"
+        )
+        assert int(await redis.get(minute_key)) == 3
+
+    @pytest.mark.asyncio
+    async def test_ingest_batch_within_budget_is_not_refused_mid_batch(
+        self, manager, scope
+    ):
+        """A batch that fits its budget succeeds end to end.
+
+        With the double-spend, a batch of 6 against a 10/minute limit paid
+        12 slots: check_batch took 6 and each document took one more, so the
+        later documents were refused with a 429 the client had already been
+        told were accepted."""
+        docs = [
+            IngestDocumentRequest(content=f"Doc {i}", scope=scope)
+            for i in range(6)
+        ]
+        batch_request = IngestBatchRequest(documents=docs, scope=scope)
+
+        response = await manager.ingest_batch(batch_request)
+
+        assert response.succeeded == 6
+        assert response.failed == 0
 
     @pytest.mark.asyncio
     async def test_ingest_from_listening_agent_short_term_direct(

@@ -651,7 +651,13 @@ class IngestionManager:
 
         for doc in request.documents:
             try:
-                result = await self.ingest_document(doc)
+                # check_batch above already spent the whole batch's budget
+                # (minute and daily). Letting each document run its own
+                # per-document check spent the same documents a second time —
+                # a batch of N consumed 2N slots — so the batch-internal calls
+                # take the same skip flag the chunk path uses.
+                result = await self.ingest_document(
+                    doc, skip_per_minute_check=True)
                 results.append(result)
             except Exception as e:
                 if request.fail_fast:
