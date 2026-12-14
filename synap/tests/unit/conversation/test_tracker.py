@@ -1290,6 +1290,9 @@ class TestFetchWriteFetch:
         reader._l2_context_is_older_than_newest_compaction = AsyncMock(
             return_value=False,
         )
+        # The reader is the conversation's owner. Ownership itself is covered by
+        # client_api/test_a_fetch_reads_only_its_own_conversation.py.
+        reader._conversation_is_the_callers = AsyncMock(return_value=True)
 
         async def _fetch():
             return await reader.fetch_short_term_context(

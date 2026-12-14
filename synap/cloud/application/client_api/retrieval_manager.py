@@ -34,7 +34,14 @@ from synap.cloud.agents.models.bundles import (
 )
 from synap.cloud.shared import graph_boundary as _graph_boundary
 from synap.cloud.shared import scope_filter as _scope_filter
-from synap.cloud.shared.scope import ScopeResolver, ScopeHierarchy, derive_item_scope
+from synap.cloud.shared.conversation_id_norm import coerce_conversation_id
+from synap.cloud.shared.scope import (
+    B2C_ISOLATION,
+    ScopeHierarchy,
+    ScopeResolver,
+    derive_item_scope,
+    effective_user_context_isolation,
+)
 from synap.cloud.shared.cache_keys import CacheKeyGenerator
 from synap.cloud.shared.scope_rung import rung_key_from_rungs as _rung_key_from_rungs
 from synap.cloud.shared.confidence import meets_confidence_threshold, ConfidenceConfig
@@ -611,6 +618,47 @@ def _uncompacted_tail(messages: List[Any]) -> List[Any]:
         total += nxt
         keep += 1
     return list(messages[-keep:])
+
+
+# Appended to every L1 key that names a conversation. Entries cached before the
+# conversation owner check existed have keys without it, so they cannot be hit.
+_OWNER_CHECKED_KEY_MARK = "|oc"
+
+
+def conversation_belongs_to_caller(
+    owner: Optional[Mapping[str, Any]],
+    *,
+    user_id: Optional[str],
+    customer_id: Optional[str],
+    is_b2c: bool,
+) -> bool:
+    """Whether a stored conversation's owner is the person a fetch is for.
+
+    Module level and public so the rule is testable by calling it.
+
+    `owner` is the conversation row's `user_id` and `customer_id`, or None when
+    there is no row. `user_id` and `customer_id` are the caller's EXTERNAL ids,
+    the form the write paths store: the conversation routes require a
+    `user_id`, and store it with the customer the caller sent. A conversation
+    therefore always belongs to one person, and its summary and turns are that
+    person's. A customer- or client-scope fetch names no person and gets none
+    of it, the same way a customer-scope read gets shared material only.
+
+    On B2B the same user id under two customers is two people, so both ids
+    must match. On B2C the user id is the whole identity and is all that is
+    compared. The stored customer is not reliable there: rows written before
+    `record_message` collapsed the ids kept a blank customer, or the one the
+    caller also sent, and refusing those would hide a person's own
+    conversation from them.
+    """
+    if owner is None or not user_id:
+        return False
+    stored_user = str(owner.get("user_id") or "")
+    if not stored_user or stored_user != user_id:
+        return False
+    if is_b2c:
+        return True
+    return bool(customer_id) and str(owner.get("customer_id") or "") == customer_id
 
 
 def temporal_window_filter_enabled() -> bool:
@@ -4567,6 +4615,59 @@ class RetrievalManager:
             logger.debug("L2 freshness check failed, serving the cached context: %s", exc)
             return False
 
+    async def _conversation_is_the_callers(
+        self,
+        conversation_id: str,
+        instance_id: str,
+        user_id: Optional[str],
+        scope: Optional[ScopeHierarchy],
+    ) -> bool:
+        """True when the conversation row in this instance belongs to the caller.
+
+        The customer compared is the scope's external id, the form the row
+        stores. The `customer_id` this read is handed is the resolved UUID (the
+        form the L2 key is built from), and comparing that against the row
+        would turn every owner away. The isolation comes from the same
+        authority the scope was resolved with.
+
+        Fails closed: no row, no database, or a failed lookup means the
+        ownership cannot be shown, and nothing is served.
+        """
+        if not user_id or scope is None:
+            return False
+        postgres = getattr(self, "postgres", None)
+        if postgres is None:
+            return False
+        try:
+            rows = await postgres.fetch_all(
+                """
+                SELECT user_id, customer_id
+                FROM conversation
+                WHERE conversation_id = :conversation_id
+                  AND instance_id = :instance_id
+                """,
+                {
+                    # The tracker writes the row under the coerced id.
+                    "conversation_id": coerce_conversation_id(conversation_id),
+                    "instance_id": instance_id,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - a failed check serves nothing, it does not fail the fetch
+            logger.warning(
+                "Conversation ownership check failed, serving no conversation "
+                "context: conversation_id=%s err=%s", conversation_id, exc,
+            )
+            return False
+        if not rows:
+            return False
+        isolation = await effective_user_context_isolation(instance_id)
+        return conversation_belongs_to_caller(
+            rows[0],
+            user_id=user_id,
+            customer_id=getattr(scope, "external_customer_id", None),
+            is_b2c=isolation == B2C_ISOLATION,
+        )
+
     async def fetch_short_term_context(
         self,
         conversation_id: str,
@@ -4618,6 +4719,38 @@ class RetrievalManager:
         if not conversation_id:
             logger.info("Short-term fetch skipped: no conversation_id")
             return ([], None)
+
+        # Steps 1-5 read by conversation id alone: the L2 copy, the stored
+        # compaction and the raw buffer. The fetch routes pass the caller's
+        # conversation_id straight through, so without this check any user,
+        # customer or client fetch that named someone else's conversation got
+        # that person's summary and recent turns. It runs ahead of the L2
+        # lookup so a copy cached before this check existed is not served
+        # either.
+        #
+        # A conversation that is not the caller's gives no conversation block.
+        # A user fetch still gets its own short-term items: that search is
+        # filtered by customer and user, not by conversation, and a fetch for
+        # a conversation not recorded yet is an ordinary first turn. Without a
+        # user that search would cover every user of the customer, so a
+        # customer or client fetch gets nothing here, as with no conversation.
+        if not await self._conversation_is_the_callers(
+            conversation_id, instance_id, user_id, scope,
+        ):
+            logger.info(
+                "Short-term fetch: conversation_id=%s is not the caller's "
+                "(user_id=%s), serving no conversation context",
+                conversation_id, user_id,
+            )
+            if not user_id:
+                return ([], None)
+            return (
+                await self._short_term_vector_items(
+                    instance_id, user_id, customer_id, client_id, scope,
+                    search_queries, precomputed_query_vectors, query_owners,
+                ),
+                None,
+            )
 
         # 1. Check L2 cache first (stores serialized ConversationContext)
         l2_key = CacheKeyGenerator.l2_user_context_key(
@@ -4774,30 +4907,10 @@ class RetrievalManager:
         )
 
         # 6. Search short-term vectors for query-relevant items
-        short_term_items: List[ContextItem] = []
-        if search_queries and self.vector is not None:
-            if scope is not None:
-                # The resolved scope carries the nested-ladder chain this arm
-                # needs; building a fresh one dropped it, so a turn recorded at
-                # one team was read back by its siblings. The user id stays the
-                # one the caller passed, which is what this arm has always
-                # filtered on. The resolved scope holds the mapped internal id
-                # instead, and swapping one for the other changes which turns
-                # a default-open client gets back. That is a separate decision.
-                st_scope = _dc_replace(scope, user_id=user_id)
-            else:
-                st_scope = ScopeHierarchy(
-                    client_id=client_id or "",
-                    instance_id=instance_id,
-                    customer_id=customer_id,
-                    user_id=user_id,
-                )
-            short_term_items = await self._search_short_term_vectors(
-                scope=st_scope,
-                search_queries=search_queries,
-                precomputed_query_vectors=precomputed_query_vectors,
-                query_owners=query_owners,
-            )
+        short_term_items = await self._short_term_vector_items(
+            instance_id, user_id, customer_id, client_id, scope,
+            search_queries, precomputed_query_vectors, query_owners,
+        )
 
         elapsed_ms = (time.time() - short_term_start) * 1000
         logger.info(
@@ -4809,6 +4922,43 @@ class RetrievalManager:
         )
 
         return (short_term_items, conversation_ctx)
+
+    async def _short_term_vector_items(
+        self,
+        instance_id: str,
+        user_id: Optional[str],
+        customer_id: Optional[str],
+        client_id: Optional[str],
+        scope: Optional[ScopeHierarchy],
+        search_queries: Optional[List[str]],
+        precomputed_query_vectors: Optional[List],
+        query_owners: Optional[List[str]],
+    ) -> List[ContextItem]:
+        """Query-relevant short-term items, searched by customer and user."""
+        if not search_queries or self.vector is None:
+            return []
+        if scope is not None:
+            # The resolved scope carries the nested-ladder chain this arm
+            # needs; building a fresh one dropped it, so a turn recorded at
+            # one team was read back by its siblings. The user id stays the
+            # one the caller passed, which is what this arm has always
+            # filtered on. The resolved scope holds the mapped internal id
+            # instead, and swapping one for the other changes which turns
+            # a default-open client gets back. That is a separate decision.
+            st_scope = _dc_replace(scope, user_id=user_id)
+        else:
+            st_scope = ScopeHierarchy(
+                client_id=client_id or "",
+                instance_id=instance_id,
+                customer_id=customer_id,
+                user_id=user_id,
+            )
+        return await self._search_short_term_vectors(
+            scope=st_scope,
+            search_queries=search_queries,
+            precomputed_query_vectors=precomputed_query_vectors,
+            query_owners=query_owners,
+        )
 
     async def _fetch_compacted_conversation(
         self,
@@ -9680,6 +9830,16 @@ class RetrievalManager:
         # is byte-identical.
         if decision.max_results_per_query:
             _skip_suffix += f"|pq{int(decision.max_results_per_query)}"
+        # A hit returns the whole bundle, conversation block included, before
+        # fetch_short_term_context checks who owns the conversation. Bundles
+        # written before that check could hold another person's summary and
+        # turns, or (for a customer or client fetch) other users' short-term
+        # items, and Core keeps one build id across upgrades, so their keys
+        # would still match. Marking every key that names a conversation
+        # leaves those entries unreachable. Keys with no conversation stay
+        # byte-identical.
+        if decision.conversation_id:
+            _skip_suffix += _OWNER_CHECKED_KEY_MARK
 
         # ⚠ The resolved chain IS the scope, and it was not in this key.
         #

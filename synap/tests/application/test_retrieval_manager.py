@@ -386,6 +386,9 @@ class TestRetrievalManager:
             scope_resolver=mock_scope_resolver,
             cache_provider=mock_cache,
         )
+        # The caller owns conv-1. Ownership itself is covered by
+        # unit/client_api/test_a_fetch_reads_only_its_own_conversation.py.
+        manager._conversation_is_the_callers = AsyncMock(return_value=True)
         items, conv_ctx = await manager.fetch_short_term_context(
             conversation_id="conv-1",
             instance_id="inst-1",
@@ -1491,10 +1494,13 @@ class TestTheL2ConversationContextIsNotServedOnceANewerCompactionExists:
             newest = MagicMock()
             newest.metadata.compaction_id = newest_id
             storage.get_from_cache = AsyncMock(return_value=newest)
-        return RetrievalManager(
+        manager = RetrievalManager(
             scope_resolver=mock_scope_resolver, cache_provider=mock_cache,
             compaction_storage=storage,
-        ), storage
+        )
+        # The caller owns conv-1; see test_a_fetch_reads_only_its_own_conversation.py.
+        manager._conversation_is_the_callers = AsyncMock(return_value=True)
+        return manager, storage
 
     @pytest.mark.asyncio
     async def test_a_cached_context_from_an_older_compaction_is_not_served(
