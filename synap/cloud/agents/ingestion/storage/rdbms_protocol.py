@@ -54,12 +54,16 @@ class RDBMSStorageProtocol(Protocol):
         scope,
         value_token: str,
         exclude_memory_ids: list,
+        pending_retirement_ids: Optional[list] = None,
     ) -> bool:
         """Echo resurrection guard lookup (ENABLE_ECHO_GUARD): True iff
         ``value_token`` appears in a retired memory (superseded/deprecated)
         for this user and in no current memory outside
-        ``exclude_memory_ids`` (the just-persisted batch). Implementations
-        without the KU lifecycle return False (never an echo)."""
+        ``exclude_memory_ids`` (the just-persisted batch).
+        ``pending_retirement_ids`` are memories whose retirement is decided
+        but deferred; they count as retired and not current, without being
+        retired in the database. Implementations without the KU lifecycle
+        return False (never an echo)."""
         ...
 
     async def current_memories_matching(

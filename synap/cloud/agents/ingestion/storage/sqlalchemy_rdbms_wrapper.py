@@ -148,12 +148,23 @@ class SQLAlchemyRDBMSWrapper:
         scope,
         value_token: str,
         exclude_memory_ids: list,
+        pending_retirement_ids: Optional[list] = None,
     ) -> bool:
         """Echo resurrection guard lookup: True iff ``value_token`` appears in
         a RETIRED memory (superseded or deprecated) for this user AND in no
         CURRENT memory outside the just-persisted batch
         (``exclude_memory_ids``). A value in that state was retired by the
-        user; an assistant re-asserting it is echoing stale context."""
+        user; an assistant re-asserting it is echoing stale context.
+
+        ``pending_retirement_ids`` are memories whose retirement is decided
+        but deferred (a SUPERSEDE whose replacement has not finished writing
+        its vectors yet). They count as retired here and stop counting as
+        current, without being retired in the database: the echo sweep runs
+        before the deferred supersession, and without this a restatement of
+        the replaced value would find the old row still current and slip
+        through as a live fact. If the replacement write fails, the old row
+        was never touched and keeps serving.
+        """
         if not getattr(scope, "user_id", None):
             return False
         escaped = (
@@ -165,10 +176,12 @@ class SQLAlchemyRDBMSWrapper:
             r"""SELECT
                    bool_or(superseded_by IS NOT NULL
                            OR deprecated_at IS NOT NULL
-                           OR deleted_at IS NOT NULL) AS retired,
+                           OR deleted_at IS NOT NULL
+                           OR id::text = ANY(:pending)) AS retired,
                    bool_or(superseded_by IS NULL AND deprecated_at IS NULL
                            AND deleted_at IS NULL
-                           AND NOT (id::text = ANY(:exclude))) AS live
+                           AND NOT (id::text = ANY(:exclude))
+                           AND NOT (id::text = ANY(:pending))) AS live
                FROM memories
                WHERE user_id = CAST(:user_id AS uuid)
                  AND client_id = CAST(:client_id AS uuid)
@@ -178,6 +191,7 @@ class SQLAlchemyRDBMSWrapper:
                 "client_id": str(scope.client_id),
                 "pattern": f"%{escaped}%",
                 "exclude": list(exclude_memory_ids or []),
+                "pending": [str(x) for x in (pending_retirement_ids or [])],
             },
         )
         if not rows:

@@ -653,6 +653,10 @@ class Stage4Organizer:
         # The cascade phase from v1 was removed: top-15 NEW-embedding sweeps
         # over-deleted by 5-14x with no equivalent in any comparable system.
         skipped_new_memory_ids: set[str] = set()
+        pending_supersessions: list = []
+        # Defined outside the KU block so the deferred-retirement gate below
+        # can read it even when the detection block failed partway through.
+        merged_records: List[Dict] = []
         if (
             self._knowledge_update_detector is not None
             and memories_to_persist
@@ -677,12 +681,28 @@ class Stage4Organizer:
                         # candidate screen reads it as context and nothing else does.
                         document_content=content,
                     )
-                    superseded_count = await self._storage.execute_supersessions(
-                        actions=ku_result.supersessions,
-                        scope=scope,
-                        http_correlation_id=http_correlation_id,
-                        ingestion_id=ingestion_id,
-                    )
+                    # Retirement of the old memories is DEFERRED until this
+                    # document's own vectors are on disk (executed after the
+                    # persist gather below): retiring the old fact before the
+                    # replacement exists turns a vector-upsert outage into
+                    # permanent data loss — the old fact is gone from
+                    # retrieval and the new one has no vector. On a vector
+                    # failure the retirement is dropped: the old memories
+                    # keep serving, and nothing is retired until a later
+                    # ingest of the same content persists its replacement's
+                    # vectors and defers a new retirement.
+                    #
+                    # Durability of the deferred decision (deliberate): the
+                    # pending retirements live only in this process's memory —
+                    # there is no persistent queue. If the process dies
+                    # between detection and retirement, the decision is lost
+                    # and is NOT recovered by re-ingesting: the old row stays
+                    # current until a future ingest of the same content runs
+                    # detection again and defers a new retirement. A durable
+                    # queue would add a failure mode (a queued retirement
+                    # whose replacement never lands) without a compensating
+                    # recovery.
+                    pending_supersessions = ku_result.supersessions
                     skipped_count = await self._storage.execute_skips(
                         actions=ku_result.skips,
                         scope=scope,
@@ -741,6 +761,17 @@ class Stage4Organizer:
                     # by the current-rows lookup; the just-persisted batch is
                     # excluded — pair verdicts own those. Flag check lives in
                     # the storage method; hasattr guards older impls.
+                    #
+                    # Ordering vs. supersessions is intended: this sweep and
+                    # execute_deletions run here (before the persist gather)
+                    # because they retire rows the user explicitly named and
+                    # must not wait on this document's vector write, while a
+                    # supersession waits for its replacement's vector. A
+                    # pending-supersession old row that matches a retraction
+                    # subject is therefore retired as a retraction first —
+                    # same outcome for the row (it retires either way), only
+                    # the audit label differs; the later deferred
+                    # supersession then no-ops on the already-retired row.
                     if (
                         delete_enabled
                         and getattr(ku_result, "retraction_sweeps", None)
@@ -764,11 +795,22 @@ class Stage4Organizer:
                     # lives inside the storage method. hasattr guards older
                     # storage impls.
                     if hasattr(self._storage, "suppress_retired_value_echoes"):
+                        # The deferred supersessions' old rows are still
+                        # current in the database at this point (their
+                        # retirement runs only after this document's vectors
+                        # are on disk). Hand them to the sweep as pending
+                        # retirements so an assistant restatement of the
+                        # replaced value cannot slip through as a live fact.
+                        # Nothing is retired early: if the replacement write
+                        # fails, the old row was never touched.
                         suppressed_echo_ids = await self._storage.suppress_retired_value_echoes(
                             memories=memories_to_persist,
                             scope=scope,
                             already_skipped_ids={
                                 a.new_memory_id for a in ku_result.skips
+                            },
+                            pending_retirement_ids={
+                                a.old_memory_id for a in pending_supersessions
                             },
                             http_correlation_id=http_correlation_id,
                             ingestion_id=ingestion_id,
@@ -886,8 +928,8 @@ class Stage4Organizer:
                             ingestion_id=ingestion_id,
                         )
                     logger.info(
-                        "Stage 4: Knowledge-update complete superseded=%d skipped=%d enriched=%d merged=%d deleted=%d subject_grouped=%d",
-                        superseded_count, skipped_count, enriched_count, merged_count, deleted_count, subject_count,
+                        "Stage 4: Knowledge-update complete deferred_supersessions=%d skipped=%d enriched=%d merged=%d deleted=%d subject_grouped=%d",
+                        len(pending_supersessions), skipped_count, enriched_count, merged_count, deleted_count, subject_count,
                     )
             except LLMTimeoutError:
                 # The classification model did not answer in time. Saving the
@@ -1048,6 +1090,123 @@ class Stage4Organizer:
         else:
             graph_entity_ids = graph_result.entity_ids
             graph_relationship_ids = graph_result.relationship_ids
+
+        # Deferred KU retirement (queued in the detection block above): only
+        # retire the old memories once this document's own vectors persisted.
+        # On a vector failure the old facts keep serving — the replacement
+        # never landed, so retiring them now would lose the fact outright.
+        # A retirement lost this way does NOT self-heal: the same content
+        # inside the 7-day content-hash idempotency window is short-circuited
+        # before detection ever runs, and the vector failure itself is
+        # reported as a partial failure, not retried. Runs before
+        # _release_graph_after_write so the graph releases the retirement
+        # queues are applied by the same call.
+        if pending_supersessions:
+            if isinstance(vector_result, Exception):
+                logger.error(
+                    "Knowledge-update: vector persistence failed; keeping %d old "
+                    "memory(ies) serving instead of retiring them",
+                    len(pending_supersessions),
+                )
+                failures.append(
+                    f"knowledge_update: supersession deferred, vector persistence "
+                    f"failed ({len(pending_supersessions)} old memory(ies) kept)"
+                )
+            else:
+                # Gate per action, not per batch: a batch-level success can
+                # still have skipped individual memories, and merged memories
+                # land through execute_merges rather than the memory-vector
+                # batch. An old memory may retire only when its replacement
+                # actually has a vector on disk — or IS a merged record the
+                # merge leg persisted.
+                #
+                # A merged record carries a FRESH uuid (execute_merges mints
+                # one per cluster), so a queued action whose replacement was
+                # absorbed by a merge points at the contributor id, never at
+                # the merged id. Count a successfully merged record's
+                # contributors as vectorized: execute_merges only returns a
+                # record after its merged vector landed in ChromaDB, so the
+                # replacement's content is on disk under the merged id.
+                merged_contributor_ids = {
+                    str(contrib_id)
+                    for m in merged_records
+                    for contrib_id in (m.get("contributor_memory_ids") or [])
+                }
+                vectorized_ids = set(vector_result.vector_ids) | {
+                    str(m["memory_id"]) for m in merged_records
+                } | merged_contributor_ids
+                driveable = []
+                for action in pending_supersessions:
+                    if str(action.new_memory_id) in vectorized_ids:
+                        driveable.append(action)
+                    else:
+                        logger.error(
+                            "Knowledge-update: replacement memory %s has no "
+                            "vector on disk; keeping old memory %s serving "
+                            "instead of retiring it",
+                            action.new_memory_id, action.old_memory_id,
+                        )
+                        failures.append(
+                            f"knowledge_update: supersession deferred, replacement "
+                            f"{action.new_memory_id} has no persisted vector "
+                            f"(old memory {action.old_memory_id} kept)"
+                        )
+                if driveable:
+                    failed_supersessions: list = []
+                    failed_sweeps: list = []
+                    superseded_count = 0
+                    try:
+                        superseded_count = await self._storage.execute_supersessions(
+                            actions=driveable,
+                            scope=scope,
+                            http_correlation_id=http_correlation_id,
+                            ingestion_id=ingestion_id,
+                            failed_actions=failed_supersessions,
+                            failed_sweeps=failed_sweeps,
+                        )
+                    except Exception as e:  # noqa: BLE001 — never fail a persist
+                        logger.error(
+                            "Knowledge-update: deferred supersession failed (non-fatal): %s",
+                            e, exc_info=True,
+                        )
+                        failures.append(f"knowledge_update supersession: {e}")
+                    else:
+                        # The coordinator's per-action catch keeps the batch going,
+                        # which used to hide a partial retirement from this
+                        # handler: the ingest reported completion while the old
+                        # fact and its replacement were both still current.
+                        # Record each failed action so the ingest reports the
+                        # incompleteness.
+                        for action in failed_supersessions:
+                            logger.error(
+                                "Knowledge-update: supersession action failed; old memory "
+                                "%s kept serving next to its replacement %s",
+                                action.old_memory_id, action.new_memory_id,
+                            )
+                            failures.append(
+                                f"knowledge_update supersession: old memory "
+                                f"{action.old_memory_id} not retired (replacement "
+                                f"{action.new_memory_id}); both may be current"
+                            )
+                        # A failed sibling sweep is a different incompleteness:
+                        # the pair retired fine, but the paraphrase rows may
+                        # still serve the old value next to the new one.
+                        for action in failed_sweeps:
+                            logger.error(
+                                "Knowledge-update: sibling value sweep failed for "
+                                "retired memory %s; rows carrying the old value may "
+                                "still be served next to %s",
+                                action.old_memory_id, action.new_memory_id,
+                            )
+                            failures.append(
+                                f"knowledge_update supersession sibling sweep: old "
+                                f"memory {action.old_memory_id} retired but rows "
+                                f"carrying the old value may still be served"
+                            )
+                    logger.info(
+                        "Knowledge-update: deferred retirement complete superseded=%d of %d",
+                        superseded_count, len(driveable),
+                    )
 
         # Graph lifecycle: KU retired memories above, before this document's
         # graph write existed. Now that it does, release their graph support.

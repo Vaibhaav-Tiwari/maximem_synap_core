@@ -53,12 +53,14 @@ async def test_release_error_does_not_fail_ingestion():
 
 
 def test_hook_sits_after_the_graph_write_and_after_ku():
-    """In organize_and_persist: KU (which queues releases) comes first, then the
-    graph write is awaited, then the hook. Never before the graph write."""
+    """In organize_and_persist: the graph write is awaited first, then the
+    deferred KU retirement runs (execute_supersessions, gated on this
+    document's own vectors), then the hook. Retirement still queues the graph
+    release, which runs after the graph write."""
     src = inspect.getsource(stage4_organization.Stage4Organizer.organize_and_persist)
-    ku = src.index("execute_supersessions(")
     graph_write = src.index("self._persist_graph_safe(")
     awaited = src.index("await asyncio.gather(")
+    ku = src.index("execute_supersessions(")
     hook = src.index("self._release_graph_after_write(graph_result")
-    assert ku < graph_write < awaited < hook
+    assert graph_write < awaited < ku < hook
     assert len(re.findall(r"_release_graph_after_write\(", src)) == 1

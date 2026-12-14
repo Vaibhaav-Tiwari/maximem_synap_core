@@ -1084,6 +1084,8 @@ class StorageCoordinator:
         scope: Scope,
         http_correlation_id: Optional[str] = None,
         ingestion_id: Optional[Any] = None,
+        failed_actions: Optional[List] = None,
+        failed_sweeps: Optional[List] = None,
     ) -> int:
         """Execute supersession actions: deprecate old memories in RDBMS + delete from ChromaDB.
 
@@ -1106,6 +1108,20 @@ class StorageCoordinator:
         memory_actions per successful supersession for the Requests-page
         changelog, carrying the LLM-generated `reason` so clients can see why.
         Returns count of successfully superseded memories.
+
+        ``failed_actions``, when a list is passed, collects every action whose
+        per-action try block raised. The per-action catch keeps the batch
+        going (one bad row must not block the others), but without this
+        out-list the caller cannot tell an ingest that retired everything
+        from one where some old rows are still current next to their
+        replacements. Callers that pass the list should surface the failures
+        (stage 4 records them in the ingest's failures).
+
+        ``failed_sweeps`` collects the actions whose pair retirement SUCCEEDED
+        but whose sibling value sweep then raised. The sweep failure is caught
+        separately so it can neither mark the action failed (the old row is
+        retired) nor vanish (the paraphrase rows may still serve the old
+        value). Callers that pass the list should surface it too.
         """
         if not actions:
             return 0
@@ -1192,14 +1208,28 @@ class StorageCoordinator:
                 #    paraphrase rows carrying the value we just retired are
                 #    still CURRENT and would be served alongside the new one
                 #    ("two emails on file"). Retire them the same way.
+                #    Its failure is caught separately: the pair retirement
+                #    above already succeeded, so a sweep error must not mark
+                #    the action failed — but it must surface (failed_sweeps),
+                #    not vanish into the per-action catch below.
                 if sibling_sweep:
-                    await self._sweep_value_siblings(
-                        action=action,
-                        scope=scope,
-                        deprecate_with_link=deprecate_with_link,
-                        http_correlation_id=http_correlation_id,
-                        ingestion_id=ingestion_id,
-                    )
+                    try:
+                        await self._sweep_value_siblings(
+                            action=action,
+                            scope=scope,
+                            deprecate_with_link=deprecate_with_link,
+                            http_correlation_id=http_correlation_id,
+                            ingestion_id=ingestion_id,
+                        )
+                    except Exception as sweep_exc:  # noqa: BLE001
+                        logger.error(
+                            "Knowledge-update: sibling value sweep failed "
+                            "old_id=%s new_id=%s error=%s",
+                            action.old_memory_id, action.new_memory_id,
+                            sweep_exc, exc_info=True,
+                        )
+                        if failed_sweeps is not None:
+                            failed_sweeps.append(action)
 
             except Exception as e:
                 logger.error(
@@ -1207,6 +1237,8 @@ class StorageCoordinator:
                     action.old_memory_id, action.new_memory_id, e,
                     exc_info=True,
                 )
+                if failed_actions is not None:
+                    failed_actions.append(action)
 
         # The superseded text was deleted from the vectors above; a cached
         # bundle may still hold it for up to the cache TTL.
@@ -1496,6 +1528,7 @@ class StorageCoordinator:
         already_skipped_ids: Optional[set] = None,
         http_correlation_id: Optional[str] = None,
         ingestion_id: Optional[Any] = None,
+        pending_retirement_ids: Optional[set] = None,
     ) -> "set[str]":
         """Echo resurrection guard (ENABLE_ECHO_GUARD, WS2 4b of the
         echo-poisoning plan): an assistant-sourced memory that re-asserts a
@@ -1504,6 +1537,14 @@ class StorageCoordinator:
         pre-deprecated: deprecate in RDBMS + drop the vector + one NONE
         changelog row. The row itself remains for audit ("deprecate, don't
         destroy").
+
+        ``pending_retirement_ids`` are memories whose SUPERSEDE retirement is
+        decided but deferred until the replacement's vectors are on disk.
+        They count as retired for this sweep — the sweep runs before the
+        deferred supersession, and without them a restatement of the replaced
+        value would find the old row still current and slip through as a live
+        fact. Nothing is retired early: if the replacement write fails, the
+        old row was never touched and keeps serving.
 
         This is what stops echo ACCUMULATION: the pair-level echo guard in KU
         only fires on SUPERSEDE verdicts, but most echoes are classified
@@ -1546,6 +1587,9 @@ class StorageCoordinator:
                         scope=scope,
                         value_token=token,
                         exclude_memory_ids=batch_ids,
+                        pending_retirement_ids=[
+                            str(x) for x in (pending_retirement_ids or [])
+                        ],
                     ):
                         echo = True
                         break
@@ -2401,6 +2445,11 @@ class StorageCoordinator:
                     "entity_ids": contributor_entities,
                     "extracted_at": resolved_extracted_at,
                     "document_created_at": resolved_dct,
+                    # Stage 4's deferred-supersession gate maps these back to
+                    # the merged id: a queued action whose replacement was
+                    # absorbed here points at a contributor id, never at the
+                    # fresh merged uuid.
+                    "contributor_memory_ids": list(merge.contributor_memory_ids),
                 })
                 logger.info(
                     "Knowledge-update MERGE: synthesized merged_id=%s from %d contributors rationale=%s",

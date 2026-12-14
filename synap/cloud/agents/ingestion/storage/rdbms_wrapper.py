@@ -387,6 +387,7 @@ class AsyncRDBMSWrapper:
         scope,
         value_token: str,
         exclude_memory_ids: list,
+        pending_retirement_ids: Optional[list] = None,
     ) -> bool:
         """No-op (never an echo): the sync RDBMS path never runs the KU echo
         guard — mirrors set_deprecated_at above."""
