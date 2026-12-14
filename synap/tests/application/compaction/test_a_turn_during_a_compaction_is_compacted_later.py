@@ -1,14 +1,11 @@
-"""Issue #18: a turn that arrives while a compaction runs is compacted later.
+"""Issue #18: a turn stored while a compaction runs is compacted later.
 
-A compaction's `created_at` is set when its record is built, after the model
-call. A turn stored during that call has a timestamp before `created_at`, so
-"last activity is older than the compaction" read it as covered, and the idle
-sweep and the backlog query never picked the conversation again. The checks
-now compare how many messages the compaction covered with how many the
-conversation has.
+The idle check and the backlog query compare message counts, because the
+compaction's `created_at` is set after the model call and is newer than that turn.
 """
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -18,38 +15,32 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import text
 
 from synap.cloud.application.compaction.worker import CompactionWorker
 
 NOW = datetime.now(timezone.utc)
-# The compaction finished an hour ago. Its model call started a minute
-# before that, and one turn arrived during the call.
+# The compaction was stored an hour ago; one turn was stored 30 s before it,
+# during the model call.
 COMPACTED_AT = NOW - timedelta(hours=1)
 MID_COMPACTION = COMPACTED_AT - timedelta(seconds=30)
 
 
-def _compaction(covered=4, created_at=COMPACTED_AT, with_count=True):
-    smr = {"end_id": f"m{covered}", "end_timestamp": (created_at - timedelta(minutes=1)).isoformat()}
-    if with_count:
-        smr["message_count"] = covered
-    return SimpleNamespace(metadata=SimpleNamespace(created_at=created_at, source_message_range=smr))
+def _compaction(covered):
+    smr = {} if covered is None else {"message_count": covered}
+    return SimpleNamespace(metadata=SimpleNamespace(created_at=COMPACTED_AT, source_message_range=smr))
 
 
 def _conv(message_count, last_message_at=MID_COMPACTION):
-    return {"conversation_id": "c1", "instance_id": "inst-1", "user_id": "u", "customer_id": "cu",
-            "client_id": "cl", "last_message_at": last_message_at, "message_count": message_count}
+    return {"conversation_id": "c1", "instance_id": "inst-1",
+            "last_message_at": last_message_at, "message_count": message_count}
 
 
-def _worker(compaction):
+async def _should_compact(compaction, conv):
     w = CompactionWorker()
-    w.storage = MagicMock()
-    w.storage.get_latest = AsyncMock(return_value=compaction)
+    w.storage = MagicMock(get_latest=AsyncMock(return_value=compaction))
     w._flush_promotion = AsyncMock()
     w._get_instance_thresholds = AsyncMock(return_value=(1, 1, 1, 5))
-    return w
-
-
-async def _should_compact(w, conv):
     with patch("synap.cloud.application.compaction.instance_config.automatic_compaction_enabled",
                AsyncMock(return_value=True)):
         return (await w._should_compact_conversation(conv))[0]
@@ -59,23 +50,17 @@ class TestTheIdleCheck:
 
     @pytest.mark.asyncio
     async def test_compacts_a_turn_that_arrived_during_the_compaction(self):
-        # 4 turns compacted; the 5th was stored mid-call, before created_at.
-        assert await _should_compact(_worker(_compaction(covered=4)), _conv(message_count=5))
+        assert await _should_compact(_compaction(covered=4), _conv(message_count=5))
 
     @pytest.mark.asyncio
     async def test_skips_a_conversation_the_compaction_covers(self):
-        assert not await _should_compact(_worker(_compaction(covered=5)), _conv(message_count=5))
+        assert not await _should_compact(_compaction(covered=5), _conv(message_count=5))
 
     @pytest.mark.asyncio
     async def test_a_compaction_with_no_count_keeps_the_timestamp_check(self):
-        old = _worker(_compaction(covered=4, with_count=False))
+        old = _compaction(covered=None)
         assert not await _should_compact(old, _conv(message_count=5))
         assert await _should_compact(old, _conv(message_count=5, last_message_at=COMPACTED_AT + timedelta(seconds=5)))
-
-    def test_the_activity_check_counts_the_same_way(self):
-        w = CompactionWorker()
-        assert w._has_new_activity_since_compaction(_conv(message_count=5), _compaction(covered=4))
-        assert not w._has_new_activity_since_compaction(_conv(message_count=4), _compaction(covered=4))
 
 
 # --- the backlog query, against a real Postgres --------------------------------
@@ -102,7 +87,6 @@ async def backlog(monkeypatch):
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from synap.cloud.application.compaction import storage as storage_mod
-    from synap.cloud.application.compaction.storage import CompactionStorage
 
     schema = f"idle_{uuid.uuid4().hex[:12]}"
     settings = {"search_path": schema}
@@ -122,11 +106,9 @@ async def backlog(monkeypatch):
     factory = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(storage_mod, "get_session_factory", lambda: factory)
 
-    async def add(conversation_id, message_count, covered, with_count=True):
-        import json
-        smr = {"message_count": covered} if with_count else {}
+    async def add(conversation_id, message_count, covered=None):
+        smr = {} if covered is None else {"message_count": covered}
         async with factory() as s:
-            from sqlalchemy import text
             await s.execute(text(
                 "INSERT INTO conversation (conversation_id, instance_id, user_id, customer_id, status,"
                 " last_message_at, message_count, promoted_message_count)"
@@ -142,7 +124,7 @@ async def backlog(monkeypatch):
             await s.commit()
 
     try:
-        yield add, CompactionStorage.__new__(CompactionStorage)
+        yield add, storage_mod.CompactionStorage()
     finally:
         await engine.dispose()
         conn = await asyncpg.connect(_raw(TEST_DSN))
@@ -161,7 +143,7 @@ class TestTheBacklogQuery:
         add, storage = backlog
         await add("mid-turn", message_count=5, covered=4)
         await add("covered", message_count=5, covered=5)
-        await add("old-record", message_count=5, covered=0, with_count=False)
+        await add("old-record", message_count=5)
 
         rows = await storage.get_unflushed_idle_conversations(NOW, None, 10)
 

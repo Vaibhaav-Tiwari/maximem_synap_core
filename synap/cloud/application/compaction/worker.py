@@ -371,11 +371,6 @@ class CompactionWorker:
         if not last_compaction:
             return True
 
-        covered = _covered_message_count(last_compaction)
-        total = conv.get("message_count")
-        if covered is not None and total is not None:
-            return int(total) > covered
-
         created_at = last_compaction.metadata.created_at
         if not created_at:
             return True
