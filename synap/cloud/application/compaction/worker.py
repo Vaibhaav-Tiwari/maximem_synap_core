@@ -20,6 +20,19 @@ from .interfaces import CompactionTriggerType
 logger = logging.getLogger(__name__)
 
 
+def _covered_message_count(compaction: Any) -> Optional[int]:
+    """How many of the conversation's messages the compaction covered.
+
+    None for a record written before `source_message_range` carried the count;
+    callers then fall back to comparing timestamps.
+    """
+    smr = getattr(compaction.metadata, "source_message_range", None) or {}
+    try:
+        return int(smr["message_count"]) if smr.get("message_count") is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 class CompactionWorker:
     """
     Background worker for idle-sweep compaction.
@@ -316,11 +329,20 @@ class CompactionWorker:
             last_compaction = None
 
         if last_compaction:
-            created_at = last_compaction.metadata.created_at
-            if created_at and created_at.tzinfo is None:
-                created_at = created_at.replace(tzinfo=timezone.utc)
-            if created_at and last_activity <= created_at:
-                return False, CompactionTriggerType.MANUAL_API  # Already compacted
+            # Counts, not timestamps: created_at is set after the model call, so
+            # a turn stored during the call is older than it and looked covered.
+            covered = _covered_message_count(last_compaction)
+            total = conv.get("message_count")
+            if covered is not None and total is not None:
+                if int(total) <= covered:
+                    return False, CompactionTriggerType.MANUAL_API  # Already compacted
+            else:
+                # A record written before the count was stored.
+                created_at = last_compaction.metadata.created_at
+                if created_at and created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=timezone.utc)
+                if created_at and last_activity <= created_at:
+                    return False, CompactionTriggerType.MANUAL_API  # Already compacted
 
         return True, CompactionTriggerType.IDLE_PERIOD
 
@@ -348,6 +370,11 @@ class CompactionWorker:
         """
         if not last_compaction:
             return True
+
+        covered = _covered_message_count(last_compaction)
+        total = conv.get("message_count")
+        if covered is not None and total is not None:
+            return int(total) > covered
 
         created_at = last_compaction.metadata.created_at
         if not created_at:

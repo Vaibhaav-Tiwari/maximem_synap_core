@@ -783,9 +783,18 @@ class CompactionStorage:
                       AND (
                           c.promoted_message_count < c.message_count
                           OR NOT EXISTS (
+                              -- Covered when the compaction counted every message.
+                              -- Not by created_at: it is set after the model call,
+                              -- so a turn stored during the call is older than it.
+                              -- A record without the count keeps the old check.
                               SELECT 1 FROM compacted_contexts cc
                               WHERE cc.conversation_id = c.conversation_id
-                                AND cc.created_at >= c.last_message_at
+                                AND COALESCE(
+                                    CASE WHEN cc.compacted_content #>> '{{metadata,source_message_range,message_count}}' ~ '^[0-9]+$'
+                                         THEN (cc.compacted_content #>> '{{metadata,source_message_range,message_count}}')::int >= c.message_count
+                                    END,
+                                    cc.created_at >= c.last_message_at
+                                )
                           )
                       )
                       {cursor}
