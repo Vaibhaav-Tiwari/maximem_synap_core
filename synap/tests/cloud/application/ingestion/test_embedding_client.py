@@ -16,6 +16,7 @@ from unittest.mock import patch, MagicMock
 import numpy as np
 
 from synap.cloud.application.ingestion.embedding_client import (
+    EmbeddingServiceError,
     SentenceTransformerEmbeddingClient,
     get_sentence_transformer_client,
 )
@@ -132,41 +133,16 @@ class TestSentenceTransformerEmbeddingClient:
         assert result == []
 
     @pytest.mark.asyncio
-    async def test_embed_fallback_zero_vector(self):
-        """Test fallback to zero vector when model unavailable."""
-        # Create client with failed model loading
+    async def test_a_model_that_did_not_load_raises(self):
+        """No zero vectors: they would be stored and searched as real ones (#13)."""
         with patch("sentence_transformers.SentenceTransformer") as mock_st:
             mock_st.side_effect = Exception("Model not found")
+            client = SentenceTransformerEmbeddingClient(dimension=384)
 
-            client = SentenceTransformerEmbeddingClient(
-                dimension=384,
-            )
-
-            # Embed should return zero vector
-            result = await client.embed("test text")
-
-            assert isinstance(result, list)
-            assert len(result) == 384
-            assert all(x == 0.0 for x in result)
-
-    @pytest.mark.asyncio
-    async def test_embed_batch_fallback_zero_vectors(self):
-        """Test fallback to zero vectors for batch when model unavailable."""
-        # Create client with failed model loading
-        with patch("sentence_transformers.SentenceTransformer") as mock_st:
-            mock_st.side_effect = Exception("Model not found")
-
-            client = SentenceTransformerEmbeddingClient(
-                dimension=384,
-            )
-
-            # Embed batch should return zero vectors
-            result = await client.embed_batch(["text 1", "text 2"])
-
-            assert isinstance(result, list)
-            assert len(result) == 2
-            assert all(len(emb) == 384 for emb in result)
-            assert all(all(x == 0.0 for x in emb) for emb in result)
+        with pytest.raises(EmbeddingServiceError):
+            await client.embed("test text")
+        with pytest.raises(EmbeddingServiceError):
+            await client.embed_batch(["text 1", "text 2"])
 
     @pytest.mark.asyncio
     @patch("sentence_transformers.SentenceTransformer")
@@ -245,23 +221,22 @@ class TestSentenceTransformerEmbeddingClient:
 
     @pytest.mark.asyncio
     @patch("sentence_transformers.SentenceTransformer")
-    async def test_embed_error_handling(self, mock_sentence_transformer):
-        """Test error handling during embedding generation."""
-        # Mock the model to raise an error during encode
+    async def test_an_encode_error_raises(self, mock_sentence_transformer):
         mock_model = MagicMock()
         mock_model.get_sentence_embedding_dimension.return_value = 384
         mock_model.encode.side_effect = Exception("Encoding error")
         mock_sentence_transformer.return_value = mock_model
-
-        # Create client and attempt to embed (dimension drives the zero-vector
-        # fallback length on encode failure)
         client = SentenceTransformerEmbeddingClient(dimension=384)
-        result = await client.embed("test text")
 
-        # Should fall back to zero vector
-        assert isinstance(result, list)
-        assert len(result) == 384
-        assert all(x == 0.0 for x in result)
+        with pytest.raises(EmbeddingServiceError):
+            await client.embed("test text")
+        with pytest.raises(EmbeddingServiceError):
+            await client.embed_batch(["text 1", "text 2"])
+
+    def test_retrieval_reports_it_as_unavailable(self):
+        from synap.cloud.application.client_api.retrieval_manager import _failure_code
+
+        assert _failure_code(EmbeddingServiceError("model is not loaded")) == "unavailable"
 
 
 class TestGetSentenceTransformerClient:

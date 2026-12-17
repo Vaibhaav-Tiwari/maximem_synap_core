@@ -30,6 +30,15 @@ class UnpinnedEmbeddingModelError(RuntimeError):
     """The model to load has no exact revision, so it is not loaded."""
 
 
+class EmbeddingServiceError(RuntimeError):
+    """No vector could be made: the model is not loaded or encode() failed.
+
+    Raised instead of returning zeros. A zero vector is stored and searched like
+    a real one, so the memory is never found and nothing reports a failure (#13).
+    Retrieval's failure code reads this name as "unavailable".
+    """
+
+
 def resolve_embedding_revision(model_name: str) -> str:
     """The exact commit to load ``model_name`` at, or raise.
 
@@ -208,7 +217,7 @@ class SentenceTransformerEmbeddingClient:
             except Exception as e:
                 logger.warning(
                     f"Failed to load sentence-transformers model '{self.model_name}': {e}. "
-                    f"Will use zero vectors for embeddings (dimension={self.dimension})."
+                    "Embedding calls will raise EmbeddingServiceError."
                 )
                 SentenceTransformerEmbeddingClient._model = None
 
@@ -230,8 +239,7 @@ class SentenceTransformerEmbeddingClient:
             return [0.0] * self.dimension
 
         if SentenceTransformerEmbeddingClient._model is None:
-            logger.warning(f"Model not available, returning zero vector for text: {text[:50]}...")
-            return [0.0] * self.dimension
+            raise EmbeddingServiceError(f"Embedding model {self.model_name} is not loaded")
 
         # For queries with prefix, ONNX path doesn't apply the prefix,
         # so route through embed_batch which handles it
@@ -274,7 +282,7 @@ class SentenceTransformerEmbeddingClient:
             return embedding.tolist() if hasattr(embedding, 'tolist') else list(embedding)
         except Exception as e:
             logger.error(f"Error generating embedding for text '{text[:50]}...': {e}")
-            return [0.0] * self.dimension
+            raise EmbeddingServiceError(f"Embedding failed: {e}") from e
 
     async def embed_batch(self, texts: List[str], is_query: bool = False) -> List[List[float]]:
         """
@@ -293,8 +301,7 @@ class SentenceTransformerEmbeddingClient:
             return []
 
         if SentenceTransformerEmbeddingClient._model is None:
-            logger.warning(f"Model not available, returning zero vectors for {len(texts)} texts")
-            return [[0.0] * self.dimension for _ in texts]
+            raise EmbeddingServiceError(f"Embedding model {self.model_name} is not loaded")
 
         encode_texts = [f"{self.query_prefix}{t}" for t in texts] if is_query and self.query_prefix else texts
 
@@ -335,7 +342,7 @@ class SentenceTransformerEmbeddingClient:
 
         except Exception as e:
             logger.error(f"Error generating embeddings for batch of {len(texts)} texts: {e}")
-            return [[0.0] * self.dimension for _ in texts]
+            raise EmbeddingServiceError(f"Embedding failed for {len(texts)} texts: {e}") from e
 
     def _initialize_onnx(self):
         """Load the pre-baked ONNX INT8 passage encoder from EMBEDDING_ONNX_DIR.
